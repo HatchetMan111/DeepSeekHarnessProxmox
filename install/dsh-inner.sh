@@ -69,15 +69,19 @@ msg_ok()    { echo -e " ${CM} ${1}"; }
 msg_warn()  { echo -e " ${YW}⚠${CL} ${1}"; }
 msg_fatal() { echo -e " ${CROSS} ${1}" >&2; exit 1; }
 
+validate_port() {
+  local name="$1" val="$2"
+  if [[ ! "$val" =~ ^[0-9]+$ ]] || (( val < 1 || val > 65535 )); then
+    msg_fatal "${name} muss eine Portnummer (1-65535) sein (ist: '${val}')."
+  fi
+}
+
 case "$INSTALL_FILEBROWSER" in
   0|1) ;;
   *) msg_fatal "INSTALL_FILEBROWSER muss 0 oder 1 sein." ;;
 esac
 if [[ "$INSTALL_FILEBROWSER" == "1" ]]; then
-  if [[ ! "$FILEBROWSER_PORT" =~ ^[0-9]+$ ]] \
-    || (( FILEBROWSER_PORT < 1 || FILEBROWSER_PORT > 65535 )); then
-    msg_fatal "FILEBROWSER_PORT muss eine Portnummer (1-65535) sein."
-  fi
+  validate_port "FILEBROWSER_PORT" "$FILEBROWSER_PORT"
   [[ "$FILEBROWSER_USER" =~ ^[A-Za-z0-9._-]{1,32}$ ]] \
     || msg_fatal "FILEBROWSER_USER: erlaubt sind 1-32 Zeichen aus [A-Za-z0-9._-]."
   [[ "$FILEBROWSER_PASSWORD" =~ ^[A-Za-z0-9._!@#%^\&*+=-]{1,64}$ ]] \
@@ -93,6 +97,18 @@ fi
   || msg_fatal "PNPM_VERSION enthält unerwartete Zeichen (erlaubt: [A-Za-z0-9._-])."
 PNPM_VERSION="${PNPM_VERSION#v}"
 [[ -n "$PNPM_VERSION" ]] || msg_fatal "PNPM_VERSION darf nicht leer sein."
+[[ "$DSH_VERSION" =~ ^[A-Za-z0-9._-]+$ ]] \
+  || msg_fatal "DSH_VERSION enthält unerwartete Zeichen (erlaubt: [A-Za-z0-9._-])."
+
+# Ports aus Argumenten ebenfalls prüfen (auch bei manuellem Aufruf im CT).
+validate_port "PUBLIC_PORT" "$PUBLIC_PORT"
+validate_port "DSH_PORT" "$DSH_PORT"
+[[ "$PUBLIC_PORT" != "$DSH_PORT" ]] \
+  || msg_fatal "PUBLIC_PORT und DSH_PORT müssen unterschiedlich sein (beide ${PUBLIC_PORT})."
+if [[ "$INSTALL_FILEBROWSER" == "1" ]]; then
+  [[ "$FILEBROWSER_PORT" != "$PUBLIC_PORT" && "$FILEBROWSER_PORT" != "$DSH_PORT" ]] \
+    || msg_fatal "FILEBROWSER_PORT (${FILEBROWSER_PORT}) kollidiert mit PUBLIC_PORT/DSH_PORT."
+fi
 
 # ───────────────────── Vollständige Fehlermeldungskette ─────────────────────
 on_error() {
@@ -106,7 +122,7 @@ on_error() {
     echo -e "${RD}── systemctl status ${APP} ──${CL}" >&2
     systemctl status "${APP}" --no-pager -l 2>&1 | tail -n 25 >&2 || true
     echo -e "${RD}── journalctl -u ${APP} (letzte 40 Zeilen) ──${CL}" >&2
-    journalctl -u "${APP}" -n 40 --no-pager 2>&1 >&2 || true
+    journalctl -u "${APP}" -n 40 --no-pager >&2 2>&1 || true
   fi
   if [[ -f /var/log/nginx/error.log ]]; then
     echo -e "${RD}── /var/log/nginx/error.log (letzte 15 Zeilen) ──${CL}" >&2
@@ -210,7 +226,11 @@ msg_ok "pnpm ist für den Plugin-Manager bereit (auch als Benutzer '${DSH_USER}'
 
 # ───────────────────────── 4. dsh installieren/aktualisieren ────────────────
 INSTALLED_DSH_VERSION="$(dsh --version 2>/dev/null || true)"
-if [[ "$DSH_VERSION" == "latest" || "$INSTALLED_DSH_VERSION" != "$DSH_VERSION" ]]; then
+# Nur die Semver extrahieren – falls dsh Präfix/Suffix ausgibt (z. B. "dsh 0.2.1-rc.2"),
+# darf der Idempotenz-Vergleich nicht fehlschlagen und jedes Update neu installieren.
+INSTALLED_DSH_VERSION="$(grep -oEm1 '[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?' <<< "$INSTALLED_DSH_VERSION" || true)"
+TARGET_DSH_VERSION="${DSH_VERSION#v}"
+if [[ "$DSH_VERSION" == "latest" || "$INSTALLED_DSH_VERSION" != "$TARGET_DSH_VERSION" ]]; then
   msg_info "@deepseek-ai/dsh@${DSH_VERSION} wird installiert (kann einige Minuten dauern)"
   npm install -g "@deepseek-ai/dsh@${DSH_VERSION}" --no-audit --no-fund --loglevel=error
 else
@@ -339,10 +359,16 @@ map $http_upgrade $dsh_connection_upgrade {
 UPGRADE
 
 msg_info "nginx als Reverse Proxy (0.0.0.0:${PUBLIC_PORT} → 127.0.0.1:${DSH_PORT})"
+# IPv6-Listen nur setzen, wenn IPv6 im Container verfügbar ist – sonst
+# scheitert nginx beim Start mit "Address family not supported".
+IPV6_LISTEN=""
+if [[ -f /proc/net/if_inet6 ]]; then
+  IPV6_LISTEN="    listen [::]:${PUBLIC_PORT};"
+fi
 cat > /etc/nginx/sites-available/dsh.conf << 'NGINX'
 server {
     listen 0.0.0.0:__PUBLIC_PORT__;
-    listen [::]:__PUBLIC_PORT__;
+__IPV6_LISTEN__
     server_name _;
     client_max_body_size 320m;
 
@@ -369,7 +395,7 @@ server {
     }
 }
 NGINX
-sed -i "s/__PUBLIC_PORT__/${PUBLIC_PORT}/g; s/__DSH_PORT__/${DSH_PORT}/g" /etc/nginx/sites-available/dsh.conf
+sed -i "s|__PUBLIC_PORT__|${PUBLIC_PORT}|g; s|__DSH_PORT__|${DSH_PORT}|g; s|__IPV6_LISTEN__|${IPV6_LISTEN}|" /etc/nginx/sites-available/dsh.conf
 ln -sfn /etc/nginx/sites-available/dsh.conf /etc/nginx/sites-enabled/dsh.conf
 rm -f /etc/nginx/sites-enabled/default
 nginx -t
@@ -554,9 +580,12 @@ WantedBy=multi-user.target
 UNIT
 
 systemctl daemon-reload
-systemctl enable nginx "$APP" >/dev/null 2>&1
+if ! systemctl enable nginx "$APP" >/dev/null 2>&1; then
+  msg_fatal "systemd-Enable für nginx/${APP} fehlgeschlagen – Autostart nicht sicher."
+fi
 if [[ "$INSTALL_FILEBROWSER" == "1" ]]; then
-  systemctl enable filebrowser >/dev/null 2>&1
+  systemctl enable filebrowser >/dev/null 2>&1 \
+    || msg_fatal "systemd-Enable für filebrowser fehlgeschlagen – Autostart nicht sicher."
 fi
 systemctl restart nginx
 # Zeitstempel vor dem Start: verhindert, dass die Verifikation den Token

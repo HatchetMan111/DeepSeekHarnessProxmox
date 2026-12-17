@@ -15,6 +15,8 @@
 # -E: ERR-Trap auch in Funktionen/Subshells | -e: bei Fehler abbrechen
 # -u: ungesetzte Variablen sind Fehler      | -o pipefail: Pipeline-Fehler zählen
 set -Eeuo pipefail
+# 077: Logs/Temp-Dateien (HOST_LOG enthält den Token-Link!) sind nur für root lesbar.
+umask 077
 
 # ───────────────────────────── Variablen ────────────────────────────────────
 REPO_USER="HatchetMan111"
@@ -54,12 +56,25 @@ INNER_FILE="dsh-inner.sh"
 INNER_URL="${INNER_URL:-${RAW_BASE}/install/${INNER_FILE}}"
 HOST_LOG="/tmp/${APP}-install-$(date +%Y%m%d-%H%M%S).log"
 
+# Update-Modus für bestehende CTs erzwingen (nur nötig, wenn der CT umbenannt
+# wurde und weder Beschreibung noch dsh-Marker im Container passen).
+FORCE_UPDATE="${FORCE_UPDATE:-0}"
+
 # DeepSeek-API-Key: optional per Umgebungsvariable setzen (Automatisierung),
 # sonst wird bei interaktivem Lauf danach gefragt. Leer = überspringen
 # (Key kann jederzeit in der Web UI unter Settings → Models eingetragen werden).
 DEEPSEEK_API_KEY="${DEEPSEEK_API_KEY:-}"
 KEY_FILE_HOST=""
-cleanup() { if [[ -n "${KEY_FILE_HOST:-}" ]]; then rm -f "$KEY_FILE_HOST"; fi; }
+KEY_FILE_CT=""
+cleanup() {
+  if [[ -n "${KEY_FILE_HOST:-}" ]]; then rm -f "$KEY_FILE_HOST"; fi
+  # Key-Datei auch im Container entfernen, falls das Inner-Script sie nicht
+  # mehr einlesen konnte (z. B. Abbruch vor dem Lesen).
+  if [[ -n "${KEY_FILE_CT:-}" ]]; then
+    pct exec "$CTID" -- rm -f "$KEY_FILE_CT" >/dev/null 2>&1 || true
+  fi
+  return 0
+}
 trap cleanup EXIT
 
 # ───────────────────────────── Ausgabe-Helfer ───────────────────────────────
@@ -68,6 +83,13 @@ CM="${GN}✔${CL}"; CROSS="${RD}✘${CL}"; INFO="${BL}ℹ${CL}"
 msg_info()  { echo -e " ${INFO} ${1}"; }
 msg_ok()    { echo -e " ${CM} ${1}"; }
 msg_fatal() { echo -e " ${CROSS} ${1}" >&2; exit 1; }
+
+validate_port() {
+  local name="$1" val="$2"
+  if [[ ! "$val" =~ ^[0-9]+$ ]] || (( val < 1 || val > 65535 )); then
+    msg_fatal "${name} muss eine Portnummer (1-65535) sein (ist: '${val}')."
+  fi
+}
 
 [[ "$DSH_VERSION" =~ ^[A-Za-z0-9._-]+$ ]] \
   || msg_fatal "DSH_VERSION enthält unerwartete Zeichen (erlaubt: [A-Za-z0-9._-])."
@@ -79,10 +101,7 @@ case "$INSTALL_FILEBROWSER" in
   *) msg_fatal "INSTALL_FILEBROWSER muss 0 oder 1 sein." ;;
 esac
 if [[ "$INSTALL_FILEBROWSER" == "1" ]]; then
-  if [[ ! "$FILEBROWSER_PORT" =~ ^[0-9]+$ ]] \
-    || (( FILEBROWSER_PORT < 1 || FILEBROWSER_PORT > 65535 )); then
-    msg_fatal "FILEBROWSER_PORT muss eine Portnummer (1-65535) sein."
-  fi
+  validate_port "FILEBROWSER_PORT" "$FILEBROWSER_PORT"
   [[ "$FILEBROWSER_USER" =~ ^[A-Za-z0-9._-]{1,32}$ ]] \
     || msg_fatal "FILEBROWSER_USER: erlaubt sind 1-32 Zeichen aus [A-Za-z0-9._-]."
   [[ "$FILEBROWSER_PASSWORD" =~ ^[A-Za-z0-9._!@#%^\&*+=-]{1,64}$ ]] \
@@ -93,6 +112,43 @@ if [[ "$INSTALL_FILEBROWSER" == "1" ]]; then
     || msg_fatal "FILEBROWSER_VERSION enthält unerwartete Zeichen."
   FILEBROWSER_VERSION="${FILEBROWSER_VERSION#v}"
 fi
+
+# ── Ports / Container-Parameter / Ressourcen validieren ─────────────────────
+validate_port "PUBLIC_PORT" "$PUBLIC_PORT"
+validate_port "DSH_PORT" "$DSH_PORT"
+[[ "$PUBLIC_PORT" != "$DSH_PORT" ]] \
+  || msg_fatal "PUBLIC_PORT und DSH_PORT müssen unterschiedlich sein (beide ${PUBLIC_PORT})."
+if [[ "$INSTALL_FILEBROWSER" == "1" ]] \
+  && [[ "$FILEBROWSER_PORT" == "$PUBLIC_PORT" || "$FILEBROWSER_PORT" == "$DSH_PORT" ]]; then
+  msg_fatal "FILEBROWSER_PORT (${FILEBROWSER_PORT}) kollidiert mit PUBLIC_PORT/DSH_PORT."
+fi
+
+if [[ -n "$CTID" ]]; then
+  if [[ ! "$CTID" =~ ^[0-9]+$ ]] || (( CTID < 100 || CTID > 999999999 )); then
+    msg_fatal "CTID muss eine numerische Container-ID sein (ist: '${CTID}')."
+  fi
+fi
+[[ "$PCT_OSVERSION" =~ ^[0-9]+$ ]] \
+  || msg_fatal "PCT_OSVERSION muss eine Debian-Hauptversion sein (z. B. 12)."
+if [[ ! "$CORES" =~ ^[0-9]+$ ]] || (( CORES < 1 || CORES > 128 )); then
+  msg_fatal "CORES muss eine Zahl zwischen 1 und 128 sein (ist: '${CORES}')."
+fi
+if [[ ! "$MEM_MB" =~ ^[0-9]+$ ]] || (( MEM_MB < 512 )); then
+  msg_fatal "MEM_MB muss eine Zahl >= 512 sein (ist: '${MEM_MB}')."
+fi
+[[ "$SWAP_MB" =~ ^[0-9]+$ ]] \
+  || msg_fatal "SWAP_MB muss eine Zahl >= 0 sein (ist: '${SWAP_MB}')."
+if [[ ! "$DISK_GB" =~ ^[0-9]+$ ]] || (( DISK_GB < 4 )); then
+  msg_fatal "DISK_GB muss eine Zahl >= 4 sein (ist: '${DISK_GB}')."
+fi
+[[ "$HOST_NAME" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] \
+  || msg_fatal "HOST_NAME: erlaubt sind 1-63 Zeichen aus [A-Za-z0-9-] (ist: '${HOST_NAME}')."
+[[ "$NET_BRIDGE" =~ ^[A-Za-z0-9._-]{1,32}$ ]] \
+  || msg_fatal "NET_BRIDGE enthält unerwartete Zeichen (ist: '${NET_BRIDGE}')."
+[[ "$STORAGE" == "auto" || "$STORAGE" =~ ^[A-Za-z0-9._-]+$ ]] \
+  || msg_fatal "STORAGE enthält unerwartete Zeichen (ist: '${STORAGE}')."
+[[ "$VZTMP_STORAGE" =~ ^[A-Za-z0-9._-]+$ ]] \
+  || msg_fatal "VZTMP_STORAGE enthält unerwartete Zeichen (ist: '${VZTMP_STORAGE}')."
 
 # ───────────────────── Vollständige Fehlermeldungskette ─────────────────────
 on_error() {
@@ -145,12 +201,20 @@ if [[ -z "$DEEPSEEK_API_KEY" ]]; then
     msg_info "Kein Terminal für die Key-Abfrage – übersprungen (später in Settings → Models)."
   fi
 fi
-DEEPSEEK_API_KEY="${DEEPSEEK_API_KEY//[[:space:]]/}"
+# Erst Leerzeichen an den Rändern trimmen, dann "Bearer "-Präfix entfernen.
+# Reihenfolge wichtig: ein Whitespace-Strip vor dem Präfix würde aus
+# "Bearer sk-..." ein "Bearersk-..." machen (besteht die Regex, ist aber kaputt).
+DEEPSEEK_API_KEY="${DEEPSEEK_API_KEY#"${DEEPSEEK_API_KEY%%[![:space:]]*}"}"
+DEEPSEEK_API_KEY="${DEEPSEEK_API_KEY%"${DEEPSEEK_API_KEY##*[![:space:]]}"}"
 DEEPSEEK_API_KEY="${DEEPSEEK_API_KEY#Bearer }"
+DEEPSEEK_API_KEY="${DEEPSEEK_API_KEY#bearer }"
+DEEPSEEK_API_KEY="${DEEPSEEK_API_KEY//[[:space:]]/}"
 if [[ -n "$DEEPSEEK_API_KEY" ]]; then
   if [[ ! "$DEEPSEEK_API_KEY" =~ ^[A-Za-z0-9_.-]{20,}$ ]]; then
     msg_fatal "API-Key hat unerwartetes Format (mind. 20 Zeichen aus [A-Za-z0-9_.-] erwartet)."
   fi
+  [[ "$DEEPSEEK_API_KEY" == sk-* ]] \
+    || msg_info "Hinweis: DeepSeek-API-Keys beginnen üblicherweise mit 'sk-' (Format wird trotzdem akzeptiert)."
   KEY_FILE_HOST="$(mktemp /tmp/.dsh-apikey.XXXXXX)"
   printf '%s' "$DEEPSEEK_API_KEY" > "$KEY_FILE_HOST"
   chmod 600 "$KEY_FILE_HOST"
@@ -161,9 +225,22 @@ if [[ -z "$CTID" ]]; then
   CTID="$(pvesh get /cluster/nextid)"
   msg_info "Keine CT-ID angegeben – verwende nächste freie ID: ${CTID}"
 fi
+[[ "$CTID" =~ ^[0-9]+$ ]] \
+  || msg_fatal "CT-ID '${CTID}' ist nicht numerisch (pvesh get /cluster/nextid lieferte Unerwartetes)."
 if pct status "$CTID" >/dev/null 2>&1; then
   UPDATE_MODE=1
-  msg_info "CT ${CTID} existiert bereits → Update-Modus (idempotente Neuinstallation)"
+  # Sicherheitsnetz: nicht versehentlich einen fremden Container umkonfigurieren.
+  CT_HOSTNAME="$(pct config "$CTID" 2>/dev/null | awk -F': ' '/^hostname:/ {print $2}')"
+  CT_DESC="$(pct config "$CTID" 2>/dev/null | awk -F': ' '/^description:/ {print $2}')"
+  if [[ "$CT_HOSTNAME" == "$HOST_NAME" ]] \
+    || [[ "$CT_DESC" == *"${APP_NAME}"* ]] \
+    || pct exec "$CTID" -- test -f /usr/local/bin/dsh-start.sh 2>/dev/null; then
+    msg_info "CT ${CTID} existiert bereits → Update-Modus (idempotente Neuinstallation)"
+  elif [[ "$FORCE_UPDATE" == "1" ]]; then
+    msg_info "CT ${CTID} existiert, sieht aber nicht nach ${APP_NAME} aus → Update-Modus erzwungen (FORCE_UPDATE=1)"
+  else
+    msg_fatal "CT ${CTID} existiert, ist aber offenbar kein ${APP_NAME}-Container (Hostname: '${CT_HOSTNAME:-?}'). Abbruch, um fremde Container nicht umzukonfigurieren. Wenn das Absicht ist: FORCE_UPDATE=1 setzen."
+  fi
 else
   UPDATE_MODE=0
 fi
@@ -172,19 +249,32 @@ fi
 if [[ "$UPDATE_MODE" -eq 0 ]]; then
   msg_info "Storage wird ermittelt"
   if [[ "$STORAGE" == "auto" ]]; then
-    STORAGE="$(pvesm status -content rootdir | awk 'NR>1 && $0 ~ /active/ {print $1; exit}')"
+    STORAGE="$(pvesm status -content rootdir | awk 'NR>1 && $3 == "active" && !seen {print $1; seen=1}')"
   fi
   [[ -n "$STORAGE" ]] || msg_fatal "Keine aktive Storage mit Inhaltstyp 'rootdir' gefunden. STORAGE=<name> setzen."
-  pvesm status -content vztmpl | awk 'NR>1 {print $1}' | grep -qx "$VZTMP_STORAGE" \
-    || msg_fatal "Storage '${VZTMP_STORAGE}' unterstützt keine Container-Templates (vztmpl). VZTMP_STORAGE=<name> setzen."
+  STORAGE_AVAIL_KIB="$(pvesm status -content rootdir | awk -v s="$STORAGE" 'NR>1 && $1 == s && $3 == "active" {print $6}')"
+  if [[ "$STORAGE" != "auto" && -z "$STORAGE_AVAIL_KIB" ]]; then
+    msg_fatal "Storage '${STORAGE}' ist nicht aktiv oder unterstützt keinen Inhaltstyp 'rootdir'."
+  fi
+  if [[ "$STORAGE_AVAIL_KIB" =~ ^[0-9]+$ ]]; then
+    NEED_KIB=$(( DISK_GB * 1024 * 1024 ))
+    if (( STORAGE_AVAIL_KIB < NEED_KIB )); then
+      msg_fatal "Storage '${STORAGE}' hat zu wenig freien Platz: ${STORAGE_AVAIL_KIB} KiB frei, ${NEED_KIB} KiB (${DISK_GB} GB) nötig. STORAGE=<name> setzen oder Platz schaffen."
+    fi
+  fi
+  pvesm status -content vztmpl | awk 'NR>1 && $3 == "active" {print $1}' | grep -x "$VZTMP_STORAGE" >/dev/null \
+    || msg_fatal "Storage '${VZTMP_STORAGE}' ist nicht aktiv oder unterstützt keine Container-Templates (vztmpl). VZTMP_STORAGE=<name> setzen."
   msg_ok "Rootfs-Storage: ${STORAGE}"
 
   msg_info "Debian-${PCT_OSVERSION}-Template wird gesucht"
   pveam update >/dev/null
+  HOST_ARCH="$(dpkg --print-architecture)"
   TEMPLATE="$(pveam available --section system \
-              | grep "debian-${PCT_OSVERSION}-standard" | awk '{print $NF}' | sort -r | head -n1)"
-  [[ -n "$TEMPLATE" ]] || msg_fatal "Kein debian-${PCT_OSVERSION}-standard-Template gefunden."
-  if ! pveam list "$VZTMP_STORAGE" | grep -q "$TEMPLATE"; then
+              | awk -v ver="$PCT_OSVERSION" -v arch="$HOST_ARCH" \
+                  '$1 == "system" && $2 ~ ("^debian-" ver "-standard_.*_" arch "\\.tar\\.") {print $2}' \
+              | sort -V | tail -n1)"
+  [[ -n "$TEMPLATE" ]] || msg_fatal "Kein debian-${PCT_OSVERSION}-standard-Template für ${HOST_ARCH} gefunden (pveam update/Netz prüfen)."
+  if ! pveam list "$VZTMP_STORAGE" | grep -F "$TEMPLATE" >/dev/null; then
     pveam download "$VZTMP_STORAGE" "$TEMPLATE" >/dev/null
   fi
   msg_ok "Template: ${TEMPLATE}"
@@ -235,7 +325,6 @@ pct exec "$CTID" -- wget -qO "/tmp/${INNER_FILE}" "${INNER_URL}"
 
 # API-Key (falls gesetzt) ohne Prozesslisten-Exposition in den CT pushen.
 # Das Inner-Script liest die Datei und löscht sie sofort wieder.
-KEY_FILE_CT=""
 if [[ -n "${DEEPSEEK_API_KEY:-}" && -f "${KEY_FILE_HOST:-}" ]]; then
   KEY_FILE_CT="/tmp/.dsh-apikey"
   pct push "$CTID" "$KEY_FILE_HOST" "$KEY_FILE_CT" >/dev/null

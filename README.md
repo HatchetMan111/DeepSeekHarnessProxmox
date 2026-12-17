@@ -37,6 +37,7 @@ CTID=150 CORES=4 MEM_MB=4096 DISK_GB=16 \
 |-----------------|-------------------|--------------------------------------------------|
 | `CTID`          | nächste freie     | Proxmox-Container-ID                             |
 | `HOST_NAME`     | `DeepSeekHarness` | Hostname des Containers                          |
+| `FORCE_UPDATE`  | `0`               | Update-Modus auch für einen bestehenden CT erzwingen, der nicht als dsh-Container erkannt wird (z. B. umbenannt) |
 | `CORES`         | `2`               | vCPUs                                            |
 | `MEM_MB`        | `4096`            | RAM in MB                                        |
 | `SWAP_MB`       | `1024`            | Swap                                             |
@@ -80,7 +81,11 @@ zusätzlich nicht-fatal gegen `https://api.deepseek.com/models`.
 
 1. Legt einen **unprivilegierten Debian-12-LXC** an (Hostname standardmäßig `DeepSeekHarness`,
    `nesting=1` für die bwrap-Sandbox von dsh, `onboot=1`, DHCP an `vmbr0`) – existiert die
-   CT-ID schon, wird stattdessen **aktualisiert**
+   CT-ID schon, wird stattdessen **aktualisiert**. Der Update-Modus prüft vorab, ob der
+   Container zur dsh-Installation passt (Hostname, Beschreibung oder
+   `/usr/local/bin/dsh-start.sh`); fremde Container werden nicht angefasst
+   (Override: `FORCE_UPDATE=1`). Vor dem Anlegen wird außerdem geprüft, ob der Ziel-Storage
+   genug freien Platz für `DISK_GB` hat.
 2. Installiert im CT: nginx, bubblewrap, **Node.js ≥ 20 (standardmäßig 22 LTS)**,
    **pnpm** (für den dsh-Plugin-Manager) und das npm-Paket `@deepseek-ai/dsh` in der
    getesteten Version. pnpm wird auf die gepinnte Version gebracht; mit
@@ -117,6 +122,25 @@ er ist nicht mit dem LXC-Root-Passwort identisch.
 3. **Workspace wählen** (im Container z. B. `/opt/dsh`)
 4. Ohne Key bei der Installation: **Settings → Models** → DeepSeek-API-Key eintragen
    ([platform.deepseek.com](https://platform.deepseek.com))
+
+### Vom Handy nutzen (Browser oder dsh-Go)
+
+- **Browser:** Die Web UI unter `http://<CT-IP>:8080` funktioniert auch mobil – Token-Link
+  am Handy öffnen, danach gilt das 30-Tage-Cookie. Dafür ist nichts weiter nötig.
+- **[dsh-Go](https://github.com/ccch1mneyyy/dsh-Go)** ist eine separate, inoffizielle
+  Handy-App (Android/iOS/HarmonyOS, AGPL-3.0) für DeepSeek Harness – **kein Bestandteil
+  dieses Installers** und nicht im Container installierbar. Wer die App gegen diesen
+  Container nutzen will:
+  1. Im Container einen SSH-Server nachrüsten (nicht vorinstalliert):
+     `pct exec <CTID> -- apt-get install -y openssh-server` und einen SSH-Key für den
+     gewünschten Benutzer hinterlegen (Passwort-Login für root ist in Debian standardmäßig aus).
+  2. In dsh-Go **Add SSH host** → **Attach only** wählen, Remote-DSH-Port `3080` und den
+     aktuellen Launch-Token aus `pct exec <CTID> -- /usr/local/bin/dsh-url` eintragen.
+  3. Achtung: dsh erzeugt bei **jedem Service-Start** einen neuen Token – nach Neustart/Update
+     den Token in der App aktualisieren. Der „Managed"-Modus der App (startet ein eigenes
+     `dsh web`) kollidiert mit dem systemd-Service und sollte hier nicht genutzt werden.
+  4. **DSH Remote** (Cloud-Relay der App) würde eine externe Verbindung einführen und passt
+     nicht zum reinen LAN-Betrieb dieses Installers.
 
 ### FileBrowser (Dateien)
 
@@ -198,7 +222,10 @@ nicht öffentlich posten. `dsh-url` ist im Container nur für root ausführbar.
 ## Update
 
 Einfach den **Einzeiler erneut ausführen** – er ist idempotent und aktualisiert
-Konfiguration, Services und (je nach `DSH_VERSION`) die App. Oder nur die App im CT:
+Konfiguration, Services und (je nach `DSH_VERSION`) die App. Der Update-Modus greift nur,
+wenn der bestehende Container als dsh-Installation erkannt wird (Hostname, Beschreibung
+oder `/usr/local/bin/dsh-start.sh`); sonst bricht der Installer ab, statt einen fremden
+Container umzukonfigurieren (`FORCE_UPDATE=1` erzwingt den Update-Modus). Oder nur die App im CT:
 
 ```bash
 pct exec <CTID> -- bash -c \
@@ -292,6 +319,8 @@ Konsequenzen:
 - **Vertrauenswürdiges Heim-LAN voraussetzen**: Wer den Token-Link hat, kann den Agent
   steuern (Kommandos ausführen). Es gibt kein separates Login/Passwort.
 - Token-Link wie ein Passwort behandeln; `dsh-url` gibt ihn nur an root aus.
+- Das Host-Log `/tmp/dsh-install-*.log` enthält den Token-Link und wird mit Modus `600`
+  (nur root lesbar) angelegt.
 - Fremde Netze/Gast-WLANs: Container nicht freigeben (PVE-Firewall oder UFW).
 - Für Zugriff aus unsicheren Netzen: VPN davor. HTTPS kann zusätzlich an nginx terminiert
   werden; dsh selbst sieht dann weiterhin HTTP und setzt kein `Secure`-Flag am Cookie.
