@@ -42,8 +42,9 @@ CTID=150 CORES=4 MEM_MB=4096 DISK_GB=16 \
 | `MEM_MB`        | `4096`            | RAM in MB                                        |
 | `SWAP_MB`       | `1024`            | Swap                                             |
 | `DISK_GB`       | `16`              | Rootfs-Größe                                     |
-| `STORAGE`       | `auto`            | Storage fürs Rootfs (`auto` = erste aktive)      |
-| `VZTMP_STORAGE` | `local`           | Storage für das Debian-Template                  |
+| `STORAGE`       | `auto`            | Storage fürs Rootfs (`auto` = erste aktive rootdir-Storage mit genug freiem Platz; funktioniert für `dir`, `lvmthin`, `zfspool`) |
+| `VZTMP_STORAGE` | `auto`            | Storage für das Debian-Template (`auto` = erste aktive vztmpl-Storage) |
+| `INSTALLER_LANG` | `auto`           | Sprache der Installer-Ausgabe: `auto` (`de*`-Locale → Deutsch, sonst Englisch), `de`, `en` |
 | `NET_BRIDGE`    | `vmbr0`           | Netzwerk-Bridge                                  |
 | `PUBLIC_PORT`   | `8080`            | Externer Port der Web UI                         |
 | `DSH_PORT`      | `3080`            | Interner dsh-Port (nur localhost)                |
@@ -84,8 +85,10 @@ zusätzlich nicht-fatal gegen `https://api.deepseek.com/models`.
    CT-ID schon, wird stattdessen **aktualisiert**. Der Update-Modus prüft vorab, ob der
    Container zur dsh-Installation passt (Hostname, Beschreibung oder
    `/usr/local/bin/dsh-start.sh`); fremde Container werden nicht angefasst
-   (Override: `FORCE_UPDATE=1`). Vor dem Anlegen wird außerdem geprüft, ob der Ziel-Storage
-   genug freien Platz für `DISK_GB` hat.
+   (Override: `FORCE_UPDATE=1`). Bei `STORAGE=auto` wird die erste aktive `rootdir`-Storage
+   gewählt, die genug freien Platz für `DISK_GB` hat (Unterstützung für `dir`/`lvmthin`/`zfspool`);
+   `VZTMP_STORAGE=auto` nimmt die erste aktive Template-Storage. Schlägt `pct create` fehl,
+   wird die vollständige Fehlermeldung von PVE mit ausgegeben.
 2. Installiert im CT: nginx, bubblewrap, **Node.js ≥ 20 (standardmäßig 22 LTS)**,
    **pnpm** (für den dsh-Plugin-Manager) und das npm-Paket `@deepseek-ai/dsh` in der
    getesteten Version. pnpm wird auf die gepinnte Version gebracht; mit
@@ -324,6 +327,37 @@ Konsequenzen:
 - Fremde Netze/Gast-WLANs: Container nicht freigeben (PVE-Firewall oder UFW).
 - Für Zugriff aus unsicheren Netzen: VPN davor. HTTPS kann zusätzlich an nginx terminiert
   werden; dsh selbst sieht dann weiterhin HTTP und setzt kein `Secure`-Flag am Cookie.
+
+---
+
+## English quick start
+
+One-liner on the **Proxmox VE host shell** (root):
+
+```bash
+bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/DeepSeekHarnessProxmox/main/install/dsh.sh)"
+```
+
+With custom ID/resources and forced English output:
+
+```bash
+CTID=150 CORES=4 MEM_MB=4096 DISK_GB=16 INSTALLER_LANG=en \
+  bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/DeepSeekHarnessProxmox/main/install/dsh.sh)"
+```
+
+- **Language:** output is English unless your locale is `de*`; force it with `INSTALLER_LANG=en|de`.
+- **Storage:** `STORAGE=auto` picks the first active `rootdir` storage (dir, lvmthin, zfspool)
+  with at least `DISK_GB` GB free; `VZTMP_STORAGE=auto` picks the first active `vztmpl` storage.
+  Override with `STORAGE=<name>` / `VZTMP_STORAGE=<name>` if needed.
+- **Existing CT:** re-running is an idempotent update; foreign containers are rejected unless
+  `FORCE_UPDATE=1` is set.
+- **After install:** open the printed token link (`?token=...`, one-time login, 30-day cookie),
+  FileBrowser is at `:8081` (default `admin`/`admin`), re-fetch a login link with
+  `pct exec <CTID> -- /usr/local/bin/dsh-url`.
+- All environment variables are documented in the German variable table above. If `pct create`
+  fails, the full PVE error message is printed; also check `pvesm status` and `pveam list`.
+- `dsh-Go` (iOS/Android client) is a separate, unofficial app – see the German section
+  „Vom Handy nutzen (Browser oder dsh-Go)“.
 
 ---
 
