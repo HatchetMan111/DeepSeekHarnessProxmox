@@ -605,13 +605,21 @@ fi
 msg_ok "Service '${APP}' ist aktiv"
 
 if [[ "$INSTALL_FILEBROWSER" == "1" ]]; then
-  if ! systemctl is-active --quiet filebrowser; then
-    journalctl -u filebrowser -n 50 --no-pager || true
-    msg_fatal "Service 'filebrowser' läuft nicht – Logausgabe siehe oben."
-  fi
-  FB_CODE="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' \
-    "http://127.0.0.1:${FILEBROWSER_PORT}/" || true)"
+  # FileBrowser meldet "Listening on" beim Start gelegentlich erst nach ~10 s –
+  # deshalb bis zu 30 s auf HTTP 200 warten statt einmalig nach 3 s zu prüfen.
+  FB_CODE=""
+  for _ in $(seq 1 30); do
+    FB_CODE="$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' \
+      "http://127.0.0.1:${FILEBROWSER_PORT}/" || true)"
+    if [[ "$FB_CODE" == "200" ]]; then break; fi
+    systemctl is-active --quiet filebrowser || break
+    sleep 1
+  done
   if [[ "$FB_CODE" != "200" ]]; then
+    if ! systemctl is-active --quiet filebrowser; then
+      journalctl -u filebrowser -n 50 --no-pager || true
+      msg_fatal "Service 'filebrowser' läuft nicht – Logausgabe siehe oben."
+    fi
     journalctl -u filebrowser -n 50 --no-pager || true
     msg_fatal "FileBrowser antwortet nicht (HTTP ${FB_CODE}) – Service/Port prüfen."
   fi
