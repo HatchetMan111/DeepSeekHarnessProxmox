@@ -15,8 +15,11 @@
 # -E: ERR-Trap auch in Funktionen/Subshells | -e: bei Fehler abbrechen
 # -u: ungesetzte Variablen sind Fehler      | -o pipefail: Pipeline-Fehler zählen
 set -Eeuo pipefail
-# 077: Logs/Temp-Dateien (HOST_LOG enthält den Token-Link!) sind nur für root lesbar.
-umask 077
+
+# WICHTIG: Kein globales 'umask 077' – pct create legt den Rootfs-Mountpunkt
+# damit als 0700 root:root an, und die Userns-Extraktion des Templates
+# scheitert mit "tar: .../rootfs: Cannot open: Permission denied".
+# Das Host-Log (enthält den Token-Link) wird stattdessen gezielt mit 0600 angelegt.
 
 # ───────────────────────────── Variablen ────────────────────────────────────
 REPO_USER="HatchetMan111"
@@ -55,6 +58,9 @@ FILEBROWSER_VERSION="${FILEBROWSER_VERSION:-2.63.23}"
 INNER_FILE="dsh-inner.sh"
 INNER_URL="${INNER_URL:-${RAW_BASE}/install/${INNER_FILE}}"
 HOST_LOG="/tmp/${APP}-install-$(date +%Y%m%d-%H%M%S).log"
+# Log enthält den Token-Link → von Anfang an nur für root lesbar (tee behält
+# die Rechte einer bestehenden Datei bei). Fallback über umask nur fürs Anlegen.
+( umask 077; : > "$HOST_LOG" ) 2>/dev/null || true
 
 # Update-Modus für bestehende CTs erzwingen (nur nötig, wenn der CT umbenannt
 # wurde und weder Beschreibung noch dsh-Marker im Container passen).
